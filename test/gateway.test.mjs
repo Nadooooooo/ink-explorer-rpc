@@ -4,7 +4,7 @@ import { after, before, describe, test } from "node:test";
 import { LIMITS } from "../src/config.mjs";
 import { ClientKeys, ClientLimits, Gate, GateBusy } from "../src/limits.mjs";
 import { landingPage, privacyPage } from "../src/pages.mjs";
-import { blockNumberOf, checkCall, isPrunedError, parsePayload } from "../src/policy.mjs";
+import { blockNumberOf, checkCall, isPrunedError, isUpstreamTrouble, parsePayload } from "../src/policy.mjs";
 import { RpcCore } from "../src/rpc.mjs";
 import { clientAddress, createGateway, limitKeyOf } from "../src/server.mjs";
 import { Upstreams } from "../src/upstream.mjs";
@@ -120,6 +120,14 @@ describe("policy", () => {
     const batch = n => JSON.stringify(new Array(n).fill({ jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [{}] }));
     assert.equal(parsePayload(batch(LIMITS.heavyPerBatch)).batch, true);
     assert.equal(parsePayload(batch(LIMITS.heavyPerBatch + 1)).error.error.code, -32005);
+  });
+
+  test("only real overload pauses a history provider", () => {
+    assert.equal(isUpstreamTrouble({ error: { code: -32005, message: "query returned more than 10000 results" } }), false);
+    assert.equal(isUpstreamTrouble({ error: { code: -32000, message: "execution reverted" } }), false);
+    assert.equal(isUpstreamTrouble({ error: { code: -32005, message: "rate limit exceeded" } }), true);
+    assert.equal(isUpstreamTrouble({ error: { code: 429, message: "slow down" } }), true);
+    assert.equal(isUpstreamTrouble({ error: { code: -32603, message: "You have exceeded your compute units capacity" } }), true);
   });
 
   test("pruned errors are recognised", () => {
@@ -323,9 +331,10 @@ describe("HTTP gateway", () => {
   const post = (body, headers = {}) => fetch(base + "/", { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
 
   test("CORS preflight and headers", async () => {
-    const pre = await fetch(base + "/", { method: "OPTIONS", headers: { origin: "https://chainlist.org", "access-control-request-method": "POST" } });
+    const pre = await fetch(base + "/", { method: "OPTIONS", headers: { origin: "https://chainlist.org", "access-control-request-method": "POST", "access-control-request-headers": "content-type, x-client-version" } });
     assert.equal(pre.status, 204);
     assert.equal(pre.headers.get("access-control-allow-origin"), "*");
+    assert.equal(pre.headers.get("access-control-allow-headers"), "content-type, x-client-version");
     const res = await post({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }, { origin: "https://chainlist.org", "cf-connecting-ip": "198.51.100.1" });
     assert.equal(res.headers.get("access-control-allow-origin"), "*");
     assert.equal(res.headers.get("cache-control"), "no-store");
@@ -396,6 +405,11 @@ describe("HTTP gateway", () => {
     await post("{broken", { "cf-connecting-ip": "192.0.2.77" });
     const output = captured.join("");
     assert.doesNotMatch(output, /192\.0\.2\.77|1234567890abcdef|secret-agent/);
+  });
+
+  test("refusals are marked as answered by the gateway", async () => {
+    const res = await post({ jsonrpc: "2.0", id: 1, method: "admin_peers" }, { "cf-connecting-ip": "198.51.100.30" });
+    assert.equal(res.headers.get("x-rpc-served-by"), "gateway");
   });
 
   test("history requests carry an honest served-by header", async () => {

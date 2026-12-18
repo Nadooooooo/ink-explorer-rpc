@@ -111,9 +111,11 @@ export function isPrunedError(response) {
 }
 
 // Error answers that mean the upstream is overloaded or refuses us, not that the call is wrong.
+// A heavy query's own error (e.g. "too many results") is the client's answer: passing it on, rather
+// than pausing the provider, keeps one client from cutting history off for everyone.
 export function isUpstreamTrouble(response) {
   const error = response?.error;
   if (!error) return false;
   const message = String(error.message || "");
-  return error.code === -32005 || error.code === 429 || /rate limit|too many requests|capacity|timeout|temporarily/i.test(message);
+  return error.code === 429 || /rate.?limit|too many requests|over capacity|exceeded .*(quota|compute units|capacity)|temporarily unavailable|service unavailable/i.test(message);
 }

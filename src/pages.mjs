@@ -198,7 +198,7 @@ export function privacyPage(net) {
 <p>Everything on a blockchain is public by design. This policy covers what we do with your use of the RPC, not data you publish on-chain.</p>
 
 <h2>Security</h2>
-<p>The RPC is reachable only over HTTPS and WSS. Our nodes are not exposed directly to the internet. Only read methods, transaction submission and subscriptions are available.</p>
+<p>The RPC is reachable only over HTTPS and WSS. The RPC ports of our nodes are not reachable from the internet; only this gateway is (the nodes keep their peer-to-peer port open, as every node must). Only read methods, transaction submission, filters and subscriptions are available.</p>
 
 <h2>Your rights</h2>
 <p>Because we keep no personal data, there is nothing we could look up, export or delete about you. If you have a question or think something here is wrong, contact us on <a href="${esc(CONTACT_URL)}">GitHub</a>.</p>

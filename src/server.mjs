@@ -15,7 +15,7 @@ const log = (level, message) => process.stdout.write(`<${level}>${message}\n`);
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "POST, GET, OPTIONS",
-  "access-control-allow-headers": "content-type, accept, origin, x-requested-with, solana-client",
+  "access-control-allow-headers": "content-type, accept, origin, x-requested-with",
   "access-control-expose-headers": "retry-after, x-rpc-served-by",
   "access-control-max-age": "86400",
 };
@@ -108,7 +108,10 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     const url = new URL(req.url || "/", "http://localhost");
     const path = url.pathname;
     if (req.method === "OPTIONS") {
-      res.writeHead(204, { ...CORS, "cache-control": "no-store", "content-length": 0 });
+      // Browser apps may add their own headers (client version, tracing…): accept what they announce.
+      const asked = req.headers["access-control-request-headers"];
+      const allow = typeof asked === "string" && /^[\w\-, ]{1,512}$/.test(asked) ? asked : CORS["access-control-allow-headers"];
+      res.writeHead(204, { ...CORS, "access-control-allow-headers": allow, vary: "access-control-request-headers", "cache-control": "no-store", "content-length": 0 });
       return res.end();
     }
     if (req.method === "GET" || req.method === "HEAD") {
@@ -158,7 +161,7 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     try {
       const trace = {};
       const answers = await core.handle(parsed.calls, { trace });
-      const servedBy = trace.history ? (trace.local ? "mixed" : "history") : "node";
+      const servedBy = trace.history ? (trace.local ? "mixed" : "history") : trace.local ? "node" : "gateway";
       if (!answers.length) {
         res.writeHead(204, { ...CORS, "cache-control": "no-store", "content-length": 0 });
         return res.end();
@@ -169,7 +172,7 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     }
   }
 
-  const server = http.createServer({ requestTimeout: 60_000, headersTimeout: 20_000, keepAliveTimeout: 75_000 }, (req, res) => {
+  const server = http.createServer({ requestTimeout: 60_000, headersTimeout: 20_000, keepAliveTimeout: 120_000 }, (req, res) => {
     onRequest(req, res).catch(() => {
       stats.failed++;
       if (!res.headersSent) send(res, 500, rpcError(null, ERR.internal, "Internal error"));

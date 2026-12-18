@@ -50,7 +50,7 @@ A limit gives HTTP 429 with `Retry-After`, or JSON-RPC error `-32005` on a socke
   agent reaches its output.
 - The pages carry no external resource and a strict CSP. They send `Cache-Control: no-transform`, so
   Cloudflare does not inject its analytics beacon. Network Error Logging is off for the zone.
-- `x-rpc-served-by: node | history | mixed` tells each client who answered.
+- `x-rpc-served-by: node | history | mixed | gateway` tells each client who answered (`gateway`: refused by a limit or the method list).
 
 ## Run
 
