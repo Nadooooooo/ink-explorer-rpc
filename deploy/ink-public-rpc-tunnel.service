@@ -1,0 +1,16 @@
+[Unit]
+Description=Cloudflare tunnel publishing the Ink Explorer public RPC
+Documentation=file:///home/ubuntu/ink-public-rpc/README.md
+After=network-online.target ink-public-rpc.service
+Wants=ink-public-rpc.service
+
+[Service]
+Type=simple
+# warn: cloudflared then logs neither connections nor requests.
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --loglevel warn --transport-loglevel warn --metrics 127.0.0.1:20291 run --token-file %h/.config/ink-public-rpc/tunnel-token
+Restart=always
+RestartSec=5
+SyslogIdentifier=ink-public-rpc-tunnel
+
+[Install]
+WantedBy=default.target

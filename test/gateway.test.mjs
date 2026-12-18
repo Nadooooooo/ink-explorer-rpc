@@ -1,0 +1,414 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { after, before, describe, test } from "node:test";
+import { LIMITS } from "../src/config.mjs";
+import { ClientKeys, ClientLimits, Gate, GateBusy } from "../src/limits.mjs";
+import { landingPage, privacyPage } from "../src/pages.mjs";
+import { blockNumberOf, checkCall, isPrunedError, parsePayload } from "../src/policy.mjs";
+import { RpcCore } from "../src/rpc.mjs";
+import { clientAddress, createGateway, limitKeyOf } from "../src/server.mjs";
+import { Upstreams } from "../src/upstream.mjs";
+
+const HEAD = 64_000_000;
+const OLD = HEAD - 50_000;
+
+// A fake JSON-RPC server: `handler(call)` returns a response object (or throws to send HTTP 500).
+function fakeNode(handler) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", c => (body += c));
+    req.on("end", () => {
+      const payload = JSON.parse(body);
+      const one = call => {
+        seen.push({ method: call.method, params: call.params, headers: req.headers });
+        return { jsonrpc: "2.0", id: call.id, ...handler(call, req) };
+      };
+      try {
+        const out = Array.isArray(payload) ? payload.map(one) : one(payload);
+        if (out?.status) {
+          res.writeHead(out.status);
+          return res.end();
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(out));
+      } catch {
+        res.writeHead(500);
+        res.end("boom");
+      }
+    });
+  });
+  return new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve({ server, seen, url: `http://127.0.0.1:${server.address().port}` })));
+}
+
+function localHandler(call) {
+  const now = Math.floor(Date.now() / 1000);
+  switch (call.method) {
+    case "eth_getBlockByNumber":
+      if (call.params[0] === "latest") return { result: { number: "0x" + HEAD.toString(16), timestamp: "0x" + now.toString(16) } };
+      return { result: { number: call.params[0] } };
+    case "eth_blockNumber":
+      return { result: "0x" + HEAD.toString(16) };
+    case "eth_getBalance":
+      return Number.parseInt(call.params[1], 16) < HEAD - 10_064
+        ? { error: { code: 4444, message: "pruned history unavailable: requested 1, earliest available 2" } }
+        : { result: "0x1" };
+    case "eth_getTransactionReceipt":
+      return { result: call.params[0] === "0xrecent" ? { status: "0x1" } : null };
+    case "eth_getTransactionByHash":
+      if (call.params[0] === "0xold") return { result: { blockNumber: "0x" + OLD.toString(16) } };
+      if (call.params[0] === "0xrecent") return { result: { blockNumber: "0x" + (HEAD - 5).toString(16) } };
+      return { result: null };
+    case "eth_newBlockFilter":
+      return { result: "0xfilter" };
+    default:
+      return { result: `local:${call.method}` };
+  }
+}
+
+describe("policy", () => {
+  test("block numbers and tags", () => {
+    assert.equal(blockNumberOf("latest", 10), 10);
+    assert.equal(blockNumberOf("earliest", 10), 0);
+    assert.equal(blockNumberOf("0x10", 99), 16);
+    assert.equal(blockNumberOf("0x" + "a".repeat(64), 9), null);
+    assert.equal(blockNumberOf(undefined, 7), 7);
+  });
+
+  test("allowlist, WebSocket-only methods and shapes", () => {
+    const ctx = { websocket: false, head: HEAD };
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{}, "latest"] }, ctx), null);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "debug_traceTransaction", params: [] }, ctx).error.code, -32601);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "admin_addPeer" }, ctx).error.code, -32601);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }, ctx).error.code, -32601);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }, { ...ctx, websocket: true }), null);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["x"] }, { ...ctx, websocket: true }).error.code, -32602);
+    assert.equal(checkCall({ jsonrpc: "2.0", id: {}, method: "eth_chainId" }, ctx).error.code, -32600);
+    assert.equal(checkCall({ jsonrpc: "1.0", id: 1, method: "eth_chainId" }, ctx).error.code, -32600);
+    assert.equal(checkCall({ id: 1, method: "eth_chainId", params: {} }, ctx).error.code, -32602);
+    assert.equal(checkCall(null, ctx).error.code, -32600);
+    assert.equal(checkCall({ id: 1, method: "eth_chainId" }, ctx), null, "jsonrpc field is optional");
+  });
+
+  test("eth_getLogs range limit", () => {
+    const ctx = { websocket: false, head: HEAD };
+    const logs = filter => checkCall({ jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter] }, ctx);
+    assert.equal(logs({ fromBlock: "0x1", toBlock: "0x" + LIMITS.logsBlockRange.toString(16) }), null);
+    assert.equal(logs({ fromBlock: "0x1", toBlock: "0x" + (LIMITS.logsBlockRange + 1).toString(16) }).error.code, -32005);
+    assert.equal(logs({ fromBlock: "earliest" }).error.code, -32005);
+    assert.equal(logs({ fromBlock: "0x" + (HEAD - 100).toString(16) }), null);
+    assert.equal(logs({ blockHash: "0x" + "b".repeat(64) }), null);
+    assert.equal(logs({ fromBlock: "pending-ish" }).error.code, -32602);
+  });
+
+  test("raw transactions are checked", () => {
+    const ctx = { websocket: false, head: HEAD };
+    const send = raw => checkCall({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: [raw] }, ctx);
+    assert.equal(send("0x02f8"), null);
+    assert.equal(send("hello").error.code, -32602);
+    assert.equal(send("0x" + "00".repeat(LIMITS.rawTxBytes + 1)).error.code, -32005);
+  });
+
+  test("payload parsing", () => {
+    assert.equal(parsePayload("{").error.error.code, -32700);
+    assert.equal(parsePayload("[]").error.error.code, -32600);
+    assert.equal(parsePayload(JSON.stringify(new Array(LIMITS.batchItems + 1).fill({}))).error.error.code, -32005);
+    assert.deepEqual(parsePayload('{"id":1}'), { batch: false, calls: [{ id: 1 }] });
+  });
+
+  test("heavy calls are capped per batch", () => {
+    const batch = n => JSON.stringify(new Array(n).fill({ jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [{}] }));
+    assert.equal(parsePayload(batch(LIMITS.heavyPerBatch)).batch, true);
+    assert.equal(parsePayload(batch(LIMITS.heavyPerBatch + 1)).error.error.code, -32005);
+  });
+
+  test("pruned errors are recognised", () => {
+    assert.equal(isPrunedError({ error: { message: "pruned history unavailable: requested 5" } }), true);
+    assert.equal(isPrunedError({ error: { message: "execution reverted" } }), false);
+    assert.equal(isPrunedError({ result: null }), false);
+  });
+});
+
+describe("limits", () => {
+  test("token bucket refills over time", () => {
+    let t = 0;
+    const limits = new ClientLimits({ perSecond: 10, burst: 20, now: () => t });
+    assert.equal(limits.take("a", 20), 0);
+    assert.equal(limits.take("a", 1), 1);
+    t += 1000;
+    assert.equal(limits.take("a", 10), 0);
+    assert.equal(limits.take("b", 5), 0, "clients are independent");
+    assert.ok(limits.take("a", 999) > 0, "a cost above the burst is refused");
+    clearInterval(limits.timer);
+  });
+
+  test("idle clients are forgotten", () => {
+    let t = 0;
+    const limits = new ClientLimits({ idleMs: 1000, now: () => t });
+    limits.take("a", 1);
+    t = 5000;
+    limits.sweep();
+    assert.equal(limits.size(), 0);
+    clearInterval(limits.timer);
+  });
+
+  test("client keys are hashed and change when the key rotates", () => {
+    let t = 0;
+    const keys = new ClientKeys({ rotateMs: 1000, now: () => t });
+    const first = keys.keyOf("203.0.113.7");
+    assert.equal(keys.keyOf("203.0.113.7"), first, "stable within a period");
+    assert.ok(!first.includes("203"), "the address is not visible in the key");
+    assert.notEqual(keys.keyOf("203.0.113.8"), first);
+    t = 1000;
+    assert.notEqual(keys.keyOf("203.0.113.7"), first, "a new period gives an unrelated key");
+  });
+
+  test("gate bounds concurrency and gives up after the wait", async () => {
+    const gate = new Gate(1, { waitMs: 50, maxQueue: 1 });
+    let release;
+    const first = gate.run(() => new Promise(r => (release = r)));
+    const second = gate.run(async () => "second");
+    await assert.rejects(gate.run(async () => "third"), GateBusy, "queue full");
+    await assert.rejects(second, GateBusy, "waited too long");
+    release("first");
+    assert.equal(await first, "first");
+    assert.equal(await gate.run(async () => "again"), "again");
+  });
+});
+
+describe("routing", () => {
+  let local, archiveA, archiveB, archiveBehaviour;
+  before(async () => {
+    local = await fakeNode(localHandler);
+    archiveBehaviour = { a: "ok" };
+    archiveA = await fakeNode(call => {
+      if (archiveBehaviour.a === "429") return { status: 429 };
+      if (archiveBehaviour.a === "limit") return { error: { code: -32005, message: "rate limit exceeded" } };
+      return { result: `archiveA:${call.method}` };
+    });
+    archiveB = await fakeNode(call => (archiveBehaviour.b === "down" ? { status: 503 } : { result: `archiveB:${call.method}` }));
+  });
+  after(() => [local, archiveA, archiveB].forEach(n => n.server.close()));
+
+  async function core({ localUrl = local.url } = {}) {
+    const up = new Upstreams({ localHttp: localUrl, archive: [archiveA.url, archiveB.url] });
+    await up.checkLocal();
+    return new RpcCore(up);
+  }
+
+  test("recent calls stay on our node, in one batch", async () => {
+    const c = await core();
+    local.seen.length = 0;
+    const out = await c.handle([
+      { jsonrpc: "2.0", id: 1, method: "eth_blockNumber" },
+      { jsonrpc: "2.0", id: "x", method: "eth_getBalance", params: ["0xabc", "latest"] },
+    ]);
+    assert.deepEqual(out.map(r => r.id), [1, "x"]);
+    assert.equal(out[1].result, "0x1");
+    assert.equal(local.seen.length, 2);
+  });
+
+  test("pruned state goes to the first history provider, without client headers", async () => {
+    const c = await core();
+    archiveA.seen.length = 0;
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 9, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
+    assert.equal(r.result, "archiveA:eth_getBalance");
+    assert.equal(r.id, 9);
+    const headers = archiveA.seen[0].headers;
+    assert.equal(headers["x-forwarded-for"], undefined);
+    assert.equal(headers["cf-connecting-ip"], undefined);
+    assert.equal(headers["user-agent"], "ink-explorer-rpc/1.0");
+  });
+
+  test("old receipts are fetched from history, unknown hashes never leave our node", async () => {
+    const c = await core();
+    archiveA.seen.length = 0;
+    const [old] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: ["0xold"] }]);
+    assert.equal(old.result, "archiveA:eth_getTransactionReceipt");
+    const [unknown] = await c.handle([{ jsonrpc: "2.0", id: 2, method: "eth_getTransactionReceipt", params: ["0xunknown"] }]);
+    assert.equal(unknown.result, null);
+    const [recent] = await c.handle([{ jsonrpc: "2.0", id: 3, method: "eth_getTransactionReceipt", params: ["0xrecent"] }]);
+    assert.deepEqual(recent.result, { status: "0x1" });
+    assert.equal(archiveA.seen.length, 1, "only the old receipt went out");
+  });
+
+  test("a rate-limited provider is skipped for the next one", async () => {
+    const c = await core();
+    archiveBehaviour.a = "429";
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
+    assert.equal(r.result, "archiveB:eth_getBalance");
+    archiveBehaviour.a = "ok";
+  });
+
+  test("a provider answering with a rate-limit error is skipped too", async () => {
+    const c = await core();
+    archiveBehaviour.a = "limit";
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
+    assert.equal(r.result, "archiveB:eth_getBalance");
+    archiveBehaviour.a = "ok";
+  });
+
+  test("when every provider fails the client gets a clear error", async () => {
+    const c = await core();
+    archiveBehaviour.a = "429";
+    archiveBehaviour.b = "down";
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
+    assert.equal(r.error.code, -32000);
+    archiveBehaviour.a = "ok";
+    archiveBehaviour.b = "ok";
+  });
+
+  test("an oversized answer is the client's error, not a reason to use history", async () => {
+    const huge = await fakeNode(call => (call.method === "eth_getBlockByNumber" && call.params[0] === "latest"
+      ? localHandler(call) : { result: "y".repeat(LIMITS.responseBytes + 1) }));
+    const c = await core({ localUrl: huge.url });
+    archiveA.seen.length = 0;
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: ["0x1", true] }]);
+    assert.equal(r.error.code, -32005);
+    assert.match(r.error.message, /too large/);
+    assert.equal(archiveA.seen.length, 0);
+    huge.server.closeAllConnections();
+    huge.server.close();
+  });
+
+  test("our node down: reads go to history, filters wait", async () => {
+    const c = await core({ localUrl: "http://127.0.0.1:9" });
+    assert.equal(c.up.healthy, false);
+    const out = await c.handle([
+      { jsonrpc: "2.0", id: 1, method: "eth_blockNumber" },
+      { jsonrpc: "2.0", id: 2, method: "eth_newBlockFilter" },
+    ]);
+    assert.equal(out[0].result, "archiveA:eth_blockNumber");
+    assert.equal(out[1].error.code, -32000);
+  });
+
+  test("notifications get no answer, refused calls keep their id", async () => {
+    const c = await core();
+    const out = await c.handle([
+      { jsonrpc: "2.0", method: "eth_blockNumber" },
+      { jsonrpc: "2.0", id: 5, method: "trace_block", params: ["latest"] },
+    ]);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].id, 5);
+    assert.equal(out[0].error.code, -32601);
+  });
+});
+
+describe("HTTP gateway", () => {
+  let local, archive, gw, base;
+  const captured = [];
+  const realWrite = process.stdout.write.bind(process.stdout);
+  before(async () => {
+    local = await fakeNode(localHandler);
+    archive = await fakeNode(call => ({ result: `archive:${call.method}` }));
+    const net = { key: "test", name: "Test", chainId: 57073, host: "rpc.example.test", localHttp: local.url, localWs: "ws://127.0.0.1:9", archive: [archive.url], explorer: "https://inkexplorer.xyz" };
+    const up = new Upstreams(net);
+    await up.checkLocal();
+    gw = createGateway(net, { upstreams: up, limits: new ClientLimits({ perSecond: 1, burst: 30 }) });
+    await new Promise(r => gw.server.listen(0, "127.0.0.1", r));
+    base = `http://127.0.0.1:${gw.server.address().port}`;
+    process.stdout.write = (chunk, ...rest) => {
+      captured.push(String(chunk));
+      return realWrite(chunk, ...rest);
+    };
+  });
+  after(() => {
+    process.stdout.write = realWrite;
+    gw.server.close();
+    clearInterval(gw.hub.heartbeat);
+    local.server.close();
+    archive.server.close();
+  });
+
+  const post = (body, headers = {}) => fetch(base + "/", { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+
+  test("CORS preflight and headers", async () => {
+    const pre = await fetch(base + "/", { method: "OPTIONS", headers: { origin: "https://chainlist.org", "access-control-request-method": "POST" } });
+    assert.equal(pre.status, 204);
+    assert.equal(pre.headers.get("access-control-allow-origin"), "*");
+    const res = await post({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }, { origin: "https://chainlist.org", "cf-connecting-ip": "198.51.100.1" });
+    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal((await res.json()).id, 1);
+  });
+
+  test("oversized bodies are refused with 413", async () => {
+    const res = await post("x".repeat(LIMITS.bodyBytes + 10), { "cf-connecting-ip": "198.51.100.2" });
+    assert.equal(res.status, 413);
+  });
+
+  test("rate limit answers 429 with Retry-After, per client", async () => {
+    const ip = { "cf-connecting-ip": "198.51.100.3" };
+    const batch = new Array(30).fill(0).map((_, i) => ({ jsonrpc: "2.0", id: i, method: "eth_chainId" }));
+    assert.equal((await post(batch, ip)).status, 200);
+    const limited = await post({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }, ip);
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+    assert.equal((await limited.json()).error.code, -32005);
+    const other = await post({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }, { "cf-connecting-ip": "198.51.100.4" });
+    assert.equal(other.status, 200, "another client is not affected");
+  });
+
+  test("IPv6 clients are limited per /64", () => {
+    assert.equal(limitKeyOf("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+    assert.equal(limitKeyOf("2001:db8:1:2:bbbb:cccc:dddd:eeee"), "2001:db8:1:2::/64");
+    assert.equal(limitKeyOf("2001:db8::5"), "2001:db8:0:0::/64");
+    assert.equal(limitKeyOf("::ffff:203.0.113.5"), "203.0.113.5");
+    assert.equal(limitKeyOf("203.0.113.5"), "203.0.113.5");
+  });
+
+  test("an oversized chunked body still gets its 413", async () => {
+    const big = "x".repeat(LIMITS.bodyBytes + 10);
+    const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } });
+    const res = await fetch(base + "/", { method: "POST", body: stream, duplex: "half", headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.20" } });
+    assert.equal(res.status, 413);
+  });
+
+  test("the client address header is only trusted from this host", () => {
+    const fake = (peer, header) => ({ socket: { remoteAddress: peer }, headers: header ? { "cf-connecting-ip": header } : {} });
+    assert.equal(clientAddress(fake("127.0.0.1", "203.0.113.9")), "203.0.113.9");
+    assert.equal(clientAddress(fake("10.0.0.5", "203.0.113.9")), "10.0.0.5");
+    assert.equal(clientAddress(fake("127.0.0.1", "not-an-ip")), "127.0.0.1");
+  });
+
+  test("pages are self-contained, strict and untransformable", async () => {
+    for (const path of ["/", "/privacy"]) {
+      const res = await fetch(base + path);
+      assert.equal(res.status, 200);
+      const csp = res.headers.get("content-security-policy");
+      assert.match(csp, /default-src 'none'/);
+      assert.match(res.headers.get("cache-control"), /no-transform/);
+      assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+      const html = await res.text();
+      assert.doesNotMatch(html, /<script[^>]+src=|<link[^>]+stylesheet|@import|googleapis|google-analytics|googletagmanager|cloudflareinsights|beacon\.min\.js|<iframe|<img[^>]+src="http/i);
+      assert.doesNotMatch(html, / style="/, "inline style attributes would break the CSP");
+      for (const m of html.matchAll(/<(script|style) nonce="([^"]+)"/g)) assert.ok(csp.includes(m[2]));
+    }
+    const healthRes = await fetch(base + "/health");
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.status, "ok");
+    assert.equal(health.chainId, 57073);
+  });
+
+  test("nothing about the client reaches the output", async () => {
+    await post({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0x1234567890abcdef1234567890abcdef12345678", "latest"] }, { "cf-connecting-ip": "192.0.2.77", "user-agent": "secret-agent" });
+    await post("{broken", { "cf-connecting-ip": "192.0.2.77" });
+    const output = captured.join("");
+    assert.doesNotMatch(output, /192\.0\.2\.77|1234567890abcdef|secret-agent/);
+  });
+
+  test("history requests carry an honest served-by header", async () => {
+    const res = await post({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }, { "cf-connecting-ip": "198.51.100.9" });
+    assert.equal(res.headers.get("x-rpc-served-by"), "history");
+    assert.equal((await res.json()).result, "archive:eth_getBalance");
+  });
+});
+
+test("page builders do not throw for both networks", () => {
+  for (const key of ["ink", "ink-sepolia"]) {
+    const net = { key, name: key, chainId: 1, host: "h", archive: ["https://ink.drpc.org"], explorer: "https://inkexplorer.xyz" };
+    assert.ok(landingPage(net).html.length > 1000);
+    assert.ok(privacyPage(net).html.includes("HMAC-SHA256"));
+  }
+});

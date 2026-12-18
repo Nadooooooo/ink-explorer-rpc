@@ -1,0 +1,20 @@
+[Unit]
+Description=Ink Explorer public RPC gateway (rpc.inkexplorer.xyz, rpc-sepolia.inkexplorer.xyz)
+Documentation=file:///home/ubuntu/ink-public-rpc/README.md
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/ink-public-rpc
+ExecStart=/home/ubuntu/.local/node/bin/node src/server.mjs
+Environment=NODE_ENV=production
+Restart=always
+RestartSec=2
+Nice=2
+MemoryHigh=768M
+MemoryMax=1G
+# The service prints only totals; nothing about clients ever reaches the journal.
+SyslogIdentifier=ink-public-rpc
+
+[Install]
+WantedBy=default.target
