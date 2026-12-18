@@ -53,6 +53,7 @@ table{border-collapse:collapse;width:100%;font-size:.95rem}td,th{border-bottom:1
 ul{padding-left:20px}li{margin:4px 0}
 .small{font-size:.88rem;color:var(--muted)}
 footer{margin-top:40px;font-size:.88rem;color:var(--muted)}
+@media (max-width:560px){main{padding:24px 16px 48px}.label{min-width:0;width:100%;margin-bottom:-4px}.url{font-size:13px}}
 `;
 
 function shell({ title, description, nonce, body, script = "" }) {
@@ -103,16 +104,16 @@ export function landingPage(net) {
 <h2>Privacy in short</h2>
 <ul>
   <li>No request logs, no IP logs, no cookies, no analytics, no accounts or API keys.</li>
-  <li>Rate limits use in-memory counters keyed by a salted hash of your address. The salt lives only in memory and changes every 24 hours.</li>
-  <li>We never link wallet addresses to IP addresses and never sell or share data.</li>
-  <li>Your address and headers are never passed to anyone. Traffic reaches us through Cloudflare.</li>
+  <li>Rate limits use in-memory counters keyed by a salted hash of your IP address. The salt lives only in memory and changes every 24 hours.</li>
+  <li>We never link wallet addresses to IP addresses, and never sell data or use it for profiling.</li>
+  <li>Your IP address and headers are never passed to anyone. Traffic reaches us through Cloudflare.</li>
 </ul>
 <p><a href="/privacy">Read the full privacy policy</a></p>
 
 <h2>What it serves</h2>
 <table>
 <tr><th scope="row">Recent blocks</th><td>From our own ${esc(net.name)} node (op-reth): blocks, transactions, state, receipts and logs of about the last ${fmt(LOCAL_HISTORY_BLOCKS)} blocks.</td></tr>
-<tr><th scope="row">Older history</th><td>Relayed without your address to ${esc(providersText(net))}, so old state, receipts and logs also work.</td></tr>
+<tr><th scope="row">Older history</th><td>Relayed without your IP address to ${esc(providersText(net))}, so old state, receipts and logs also work.</td></tr>
 <tr><th scope="row">Transactions</th><td><code>eth_sendRawTransaction</code> goes from our node to the ${esc(net.name)} sequencer.</td></tr>
 <tr><th scope="row">WebSocket</th><td><code>eth_subscribe</code>: newHeads, logs, newPendingTransactions, syncing.</td></tr>
 <tr><th scope="row">Not offered</th><td>debug_, trace_, txpool_, admin_ and signing methods.</td></tr>
@@ -174,7 +175,7 @@ export function privacyPage(net) {
   <li>We do not log requests, responses, IP addresses, user agents or wallet addresses.</li>
   <li>We do not use cookies, accounts, API keys, fingerprinting, analytics or third-party scripts, including on these pages.</li>
   <li>We do not link IP addresses to wallet addresses or transactions.</li>
-  <li>We do not sell, rent or share data, and we do not use it for advertising or profiling.</li>
+  <li>We do not sell or rent data, and do not use it for advertising or profiling. Calls are passed on only as described under “Who else is involved”, without anything that identifies you.</li>
 </ul>
 
 <h2>What is processed, and for how long</h2>
