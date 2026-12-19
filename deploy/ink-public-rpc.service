@@ -1,12 +1,15 @@
+# systemd user unit for the gateway. Install: copy to ~/.config/systemd/user/, adjust the paths,
+# then `systemctl --user enable --now ink-public-rpc` (and `loginctl enable-linger` to run at boot).
 [Unit]
 Description=Ink Explorer public RPC gateway (rpc.inkexplorer.xyz, rpc-sepolia.inkexplorer.xyz)
-Documentation=file:///home/ubuntu/ink-public-rpc/README.md
+Documentation=https://github.com/Nadooooooo/ink-explorer-rpc
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/ubuntu/ink-public-rpc
-ExecStart=/home/ubuntu/.local/node/bin/node src/server.mjs
+WorkingDirectory=%h/ink-public-rpc
+# Node.js 22.12 or newer; point this at your own installation.
+ExecStart=%h/.local/node/bin/node src/server.mjs
 Environment=NODE_ENV=production
 Restart=always
 RestartSec=2
