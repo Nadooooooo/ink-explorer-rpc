@@ -3,16 +3,41 @@
   "version": "1.0.0",
   "private": true,
   "description": "Privacy-first public JSON-RPC gateway for Ink and Ink Sepolia, served from Ink Explorer's own nodes",
-  "type": "module",
+  "keywords": [
+    "ink",
+    "json-rpc",
+    "rpc",
+    "ethereum",
+    "op-stack",
+    "privacy",
+    "websocket"
+  ],
+  "homepage": "https://rpc.inkexplorer.xyz",
+  "bugs": {
+    "url": "https://github.com/Nadooooooo/ink-explorer-rpc/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nadooooooo/ink-explorer-rpc.git"
+  },
   "license": "MIT",
+  "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test --test-timeout=20000 test/*.test.mjs"
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test --test-timeout=20000 test/*.test.mjs",
+    "coverage": "node --test --experimental-test-coverage --test-timeout=20000 test/*.test.mjs",
+    "live-check": "node scripts/live-check.mjs"
   },
   "dependencies": {
     "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2"
   }
 }

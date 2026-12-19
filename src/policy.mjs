@@ -1,6 +1,33 @@
-// Pure request checks: no I/O, so the rules are easy to test.
+// @ts-check
+// Pure request checks: no I/O, so every rule can be tested without a node.
 import { ALLOWED_METHODS, HEAVY, LIMITS, SUBSCRIPTION_KINDS, WEIGHTS, WS_ONLY } from "./config.mjs";
 
+/**
+ * A JSON-RPC call as received from a client. Nothing about it is trusted until checkCall() accepts it.
+ * @typedef {object} RpcCall
+ * @property {string} [jsonrpc]
+ * @property {string | number | null} [id]  absent for a notification (no answer expected)
+ * @property {string} method
+ * @property {unknown[]} [params]
+ */
+
+/**
+ * @typedef {object} RpcError
+ * @property {number} code
+ * @property {string} message
+ * @property {unknown} [data]
+ */
+
+/**
+ * A JSON-RPC answer: exactly one of `result` and `error` is present.
+ * @typedef {object} RpcResponse
+ * @property {"2.0"} jsonrpc
+ * @property {string | number | null} id
+ * @property {unknown} [result]
+ * @property {RpcError} [error]
+ */
+
+/** JSON-RPC error codes used by the gateway. -32005 ("limit exceeded") is the de-facto code for rate limits. */
 export const ERR = {
   parse: -32700,
   invalidRequest: -32600,
@@ -11,19 +38,36 @@ export const ERR = {
   unavailable: -32000,
 };
 
+/**
+ * @param {string | number | null | undefined} id
+ * @param {number} code
+ * @param {string} message
+ * @param {unknown} [data]
+ * @returns {RpcResponse}
+ */
 export function rpcError(id, code, message, data) {
   const error = { code, message };
   if (data !== undefined) error.data = data;
   return { jsonrpc: "2.0", id: id ?? null, error };
 }
 
+/**
+ * Credits a call spends from the client's bucket (1 unless listed in WEIGHTS).
+ * @param {unknown} method
+ * @returns {number}
+ */
 export function weightOf(method) {
-  return WEIGHTS[method] || 1;
+  return (typeof method === "string" && WEIGHTS[/** @type {keyof typeof WEIGHTS} */ (method)]) || 1;
 }
 
 const TAGS = new Set(["latest", "pending", "safe", "finalized"]);
 
-// Block tag or number → number, given the current head. `null` = unknown (a hash, a bad value).
+/**
+ * Block tag or number → block number, given the current head.
+ * @param {unknown} value  "latest", "0x1a", { blockNumber: "0x1a" }, a block hash…
+ * @param {number} head
+ * @returns {number | null} null when the value does not name a block by number (a hash, a bad value)
+ */
 export function blockNumberOf(value, head) {
   if (value === undefined || value === null) return head;
   if (typeof value === "string") {
@@ -32,11 +76,19 @@ export function blockNumberOf(value, head) {
     if (/^0x[0-9a-fA-F]{1,16}$/.test(value)) return Number.parseInt(value, 16);
     return null;
   }
-  if (typeof value === "object" && typeof value.blockNumber === "string") return blockNumberOf(value.blockNumber, head);
+  if (typeof value === "object" && typeof (/** @type {any} */ (value).blockNumber) === "string") {
+    return blockNumberOf(/** @type {any} */ (value).blockNumber, head);
+  }
   return null;
 }
 
-// Checks one call. Returns null when it may go on, or an error response.
+/**
+ * Checks one call against the public policy: allowed method, shape of the parameters, log range,
+ * transaction size, subscription kind.
+ * @param {any} call  anything the client sent as one element
+ * @param {{ websocket: boolean, head: number }} context
+ * @returns {RpcResponse | null} null when the call may go on, otherwise the error to answer
+ */
 export function checkCall(call, { websocket, head }) {
   if (!call || typeof call !== "object" || Array.isArray(call)) {
     return rpcError(null, ERR.invalidRequest, "Invalid request");
@@ -81,7 +133,12 @@ export function checkCall(call, { websocket, head }) {
   return null;
 }
 
-// Parses an HTTP body or WebSocket message into calls. Returns { batch, calls } or { error }.
+/**
+ * Parses an HTTP body or a WebSocket message into calls. Batch-level limits are checked here, so a
+ * refused batch costs no rate-limit credit and never reaches a node.
+ * @param {string} text
+ * @returns {{ batch: boolean, calls: any[], error?: undefined } | { error: RpcResponse, batch?: undefined, calls?: undefined }}
+ */
 export function parsePayload(text) {
   let payload;
   try {
@@ -103,16 +160,25 @@ export function parsePayload(text) {
   return { batch: false, calls: [payload] };
 }
 
-// Does an answer from our node mean "older than what this node keeps"?
+/**
+ * Does an answer from our node mean "older than what this node keeps"? op-reth answers
+ * "pruned history unavailable"; other clients use the other wordings.
+ * @param {RpcResponse | null | undefined} response
+ * @returns {boolean}
+ */
 export function isPrunedError(response) {
   const message = response?.error?.message;
   if (typeof message !== "string") return false;
   return /pruned|history (is )?unavailable|missing trie node|state (is )?not available|old data not available/i.test(message);
 }
 
-// Error answers that mean the upstream is overloaded or refuses us, not that the call is wrong.
-// A heavy query's own error (e.g. "too many results") is the client's answer: passing it on, rather
-// than pausing the provider, keeps one client from cutting history off for everyone.
+/**
+ * Error answers that mean the upstream is overloaded or refuses us, not that the call is wrong.
+ * A heavy query's own error (e.g. "too many results") is the client's answer: passing it on, rather
+ * than pausing the provider, keeps one client from cutting history off for everyone.
+ * @param {RpcResponse | null | undefined} response
+ * @returns {boolean}
+ */
 export function isUpstreamTrouble(response) {
   const error = response?.error;
   if (!error) return false;

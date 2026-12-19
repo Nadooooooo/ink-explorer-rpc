@@ -1,12 +1,28 @@
-// Answers a list of checked calls: our node first, history providers for what it no longer keeps.
+// @ts-check
+// Answers a list of calls: our node first, history providers for what it no longer keeps.
+//
+// Flow of one request (HTTP body or WebSocket message):
+//   1. checkCall() refuses what the public policy does not allow (no upstream is contacted);
+//   2. the accepted calls go to our node as ONE batch, with internal ids 0..n-1;
+//   3. each answer that means "pruned" (or a null receipt for a known old transaction) is asked
+//      again from a history provider, with nothing but method and params;
+//   4. answers are put back in the client's order with the client's own ids.
+// When our node is unhealthy, step 2 is skipped and reads go to the history providers directly;
+// filters, which only exist on our node, are refused with a "retry later" error.
 import { LOCAL_HISTORY_BLOCKS, LOCAL_ONLY } from "./config.mjs";
 import { GateBusy } from "./limits.mjs";
 import { TooLargeError } from "./upstream.mjs";
 import { ERR, blockNumberOf, checkCall, isPrunedError, rpcError } from "./policy.mjs";
 
+/** Totals printed every 10 minutes. Counters only: no method parameters, no client. */
 export class Stats {
   constructor() {
-    this.reset();
+    this.calls = 0; // every call received, accepted or not
+    this.local = 0; // answered by our node
+    this.history = 0; // answered by a history provider
+    this.refused = 0; // refused by the policy (method, shape, range)
+    this.limited = 0; // refused by a rate, size or concurrency limit
+    this.failed = 0; // no upstream could answer
   }
   reset() {
     this.calls = 0;
@@ -18,40 +34,74 @@ export class Stats {
   }
 }
 
+/**
+ * A call without an `id` member is a notification: JSON-RPC forbids answering it.
+ * @param {unknown} call
+ */
 function hasId(call) {
   return call && typeof call === "object" && Object.hasOwn(call, "id");
 }
 
+/**
+ * Which upstreams answered one request, for the x-rpc-served-by header.
+ * @typedef {{ local?: number, history?: number }} Trace
+ */
+
+/**
+ * @typedef {object} PendingCall
+ * @property {number} index  position in the client's batch
+ * @property {any} call      the client's call, as sent
+ * @property {import("./policy.mjs").RpcCall & { id: number }} internal  same call with an internal id
+ */
+
 export class RpcCore {
+  /**
+   * @param {import("./upstream.mjs").Upstreams} upstreams
+   * @param {{ stats?: Stats }} [options]
+   */
   constructor(upstreams, { stats = new Stats() } = {}) {
     this.up = upstreams;
+    /** @type {Stats} */
     this.stats = stats;
   }
 
+  /** @returns {number | null} first block our node still keeps in full, null before the first health check */
   oldBoundary() {
     return this.up.head === null ? null : this.up.head - LOCAL_HISTORY_BLOCKS;
   }
 
-  // Our node no longer keeps this block's receipts?
+  /**
+   * Does our node no longer keep this block's receipts?
+   * @param {unknown} ref  block tag, number or hash
+   */
   async isOldBlock(ref) {
     const boundary = this.oldBoundary();
-    if (boundary === null) return false;
-    let number = blockNumberOf(ref, this.up.head);
+    const head = this.up.head;
+    if (boundary === null || head === null) return false;
+    let number = blockNumberOf(ref, head);
     if (number === null && typeof ref === "string" && /^0x[0-9a-fA-F]{64}$/.test(ref)) {
-      const block = await this.up.localOne("eth_getBlockByHash", [ref, false]);
-      number = block?.result?.number ? Number.parseInt(block.result.number, 16) : null;
+      const block = /** @type {any} */ (await this.up.localOne("eth_getBlockByHash", [ref, false]))?.result;
+      number = block?.number ? Number.parseInt(block.number, 16) : null;
     }
     return number !== null && number < boundary;
   }
 
+  /**
+   * Should this answer from our node be asked again from a history provider?
+   * Yes for "pruned" errors. A `null` result is ambiguous ("unknown" or "too old"), so it is only
+   * relayed for receipts of a transaction or block that our node knows and that is old.
+   * @param {import("./policy.mjs").RpcCall} call
+   * @param {import("./policy.mjs").RpcResponse} response
+   * @returns {Promise<boolean>}
+   */
   async needsHistory(call, response) {
     if (isPrunedError(response)) return true;
     if (response?.error || response?.result !== null) return false;
     if (call.method === "eth_getTransactionReceipt") {
       // Only when our node knows the transaction and it is older than the window: a missing or pending
       // hash is never sent to a third party.
-      const tx = await this.up.localOne("eth_getTransactionByHash", call.params || []);
-      const number = tx?.result?.blockNumber ? Number.parseInt(tx.result.blockNumber, 16) : null;
+      const tx = /** @type {any} */ (await this.up.localOne("eth_getTransactionByHash", call.params || []))?.result;
+      const number = tx?.blockNumber ? Number.parseInt(tx.blockNumber, 16) : null;
       const boundary = this.oldBoundary();
       return number !== null && boundary !== null && number < boundary;
     }
@@ -59,6 +109,11 @@ export class RpcCore {
     return false;
   }
 
+  /**
+   * Relays one call to the history providers and turns their failures into client-readable errors.
+   * @param {import("./policy.mjs").RpcCall} call
+   * @returns {Promise<import("./policy.mjs").RpcResponse>}
+   */
   async viaHistory(call) {
     try {
       const response = await this.up.archive(call);
@@ -72,19 +127,30 @@ export class RpcCore {
     }
   }
 
-  // calls: raw objects from the client. Returns the responses in the same order; notifications
-  // (calls without an id) get no response.
+  /**
+   * Answers the calls of one request, in the client's order; notifications get no answer.
+   * @param {any[]} calls  raw elements from the client
+   * @param {{ websocket?: boolean, trace?: Trace }} [options]
+   * @returns {Promise<import("./policy.mjs").RpcResponse[]>}
+   */
   async handle(calls, options = {}) {
     const aligned = await this.handleAligned(calls, options);
-    return aligned.filter(Boolean);
+    return aligned.filter(/** @returns {r is import("./policy.mjs").RpcResponse} */ r => r !== undefined);
   }
 
-  // Same, but one slot per call (undefined for a notification), so callers can merge other answers.
+  /**
+   * Same as handle(), but with one slot per call (undefined for a notification), so the WebSocket
+   * hub can merge the answers of subscription calls into the same batch.
+   * @param {any[]} calls
+   * @param {{ websocket?: boolean, trace?: Trace }} [options]
+   * @returns {Promise<(import("./policy.mjs").RpcResponse | undefined)[]>}
+   */
   async handleAligned(calls, { websocket = false, trace = {} } = {}) {
-    trace.local ??= 0;
-    trace.history ??= 0;
+    const counts = { local: 0, history: 0 };
     const head = this.up.head ?? 0;
+    /** @type {(import("./policy.mjs").RpcResponse | undefined)[]} */
     const out = new Array(calls.length);
+    /** @type {PendingCall[]} */
     const pending = [];
     calls.forEach((call, index) => {
       this.stats.calls++;
@@ -98,6 +164,7 @@ export class RpcCore {
     });
 
     if (pending.length) {
+      /** @type {(import("./policy.mjs").RpcResponse | null)[] | null} */
       let localAnswers = null;
       if (this.up.healthy) {
         try {
@@ -107,23 +174,25 @@ export class RpcCore {
             const message = error instanceof GateBusy ? "Server busy, retry shortly" : "Response too large, narrow the query or split the batch";
             for (const p of pending) out[p.index] = rpcError(p.call.id, ERR.limit, message);
             this.stats.limited += pending.length;
-            return this.finish(calls, out);
+            return this.finish(calls, out, trace, counts);
           }
           localAnswers = null; // node unreachable right now: same path as maintenance
         }
       }
-      const byId = new Map((localAnswers || []).filter(Boolean).map(r => [r.id, r]));
+      const byId = new Map(
+        (localAnswers || []).flatMap(r => (r ? [/** @type {[unknown, import("./policy.mjs").RpcResponse]} */ ([r.id, r])] : [])),
+      );
       await Promise.all(pending.map(async p => {
         const internal = p.internal;
         if (localAnswers) {
           const answer = byId.get(internal.id) || rpcError(internal.id, ERR.internal, "No answer from node");
           if (await this.needsHistory(internal, answer).catch(() => false)) {
             out[p.index] = await this.viaHistory({ ...internal, id: p.call.id });
-            trace.history++;
+            counts.history++;
             return;
           }
           this.stats.local++;
-          trace.local++;
+          counts.local++;
           out[p.index] = { ...answer, id: p.call.id ?? null };
           return;
         }
@@ -133,13 +202,23 @@ export class RpcCore {
           return;
         }
         out[p.index] = await this.viaHistory({ ...internal, id: p.call.id });
-        trace.history++;
+        counts.history++;
       }));
     }
-    return this.finish(calls, out);
+    return this.finish(calls, out, trace, counts);
   }
 
-  finish(calls, out) {
+  /**
+   * Drops answers to notifications (except "invalid request", which JSON-RPC answers with id null)
+   * and adds this request's counts to the caller's trace.
+   * @param {any[]} calls
+   * @param {(import("./policy.mjs").RpcResponse | undefined)[]} out
+   * @param {Trace} trace
+   * @param {{ local: number, history: number }} counts
+   */
+  finish(calls, out, trace, counts) {
+    trace.local = (trace.local ?? 0) + counts.local;
+    trace.history = (trace.history ?? 0) + counts.history;
     return out.map((response, i) => (response && (hasId(calls[i]) || response.error?.code === ERR.invalidRequest) ? response : undefined));
   }
 }

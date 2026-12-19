@@ -1,3 +1,4 @@
+// @ts-check
 // End-to-end check of a deployed endpoint, as any user would see it.
 //   node scripts/live-check.mjs https://rpc.inkexplorer.xyz 57073
 import WebSocket from "ws";
@@ -25,7 +26,7 @@ async function check(name, fn) {
     const detail = await fn();
     results.push({ name, ok: true, detail });
   } catch (error) {
-    results.push({ name, ok: false, detail: error.message });
+    results.push({ name, ok: false, detail: error instanceof Error ? error.message : String(error) });
   }
 }
 
@@ -161,6 +162,7 @@ await check("WebSocket: newHeads and calls", () => new Promise((resolve, reject)
 if (checkRateLimit) {
   await check("rate limit answers 429 + Retry-After", async () => {
     const batch = Array.from({ length: 100 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "eth_chainId" }));
+    /** @type {string | null} */
     let limited = null;
     for (let i = 0; i < 6 && !limited; i++) {
       const r = await fetch(base + "/", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(batch) });

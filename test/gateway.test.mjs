@@ -8,6 +8,7 @@ import { blockNumberOf, checkCall, isPrunedError, isUpstreamTrouble, parsePayloa
 import { RpcCore } from "../src/rpc.mjs";
 import { clientAddress, createGateway, limitKeyOf } from "../src/server.mjs";
 import { Upstreams } from "../src/upstream.mjs";
+import WebSocket, { WebSocketServer } from "ws";
 
 const HEAD = 64_000_000;
 const OLD = HEAD - 50_000;
@@ -425,4 +426,133 @@ test("page builders do not throw for both networks", () => {
     assert.ok(landingPage(net).html.length > 1000);
     assert.ok(privacyPage(net).html.includes("HMAC-SHA256"));
   }
+});
+
+describe("WebSocket gateway", () => {
+  let local, archive, node, gw, base;
+  const nodeSockets = new Set();
+  before(async () => {
+    local = await fakeNode(localHandler);
+    archive = await fakeNode(call => ({ result: `archive:${call.method}` }));
+    // A fake node socket: answers eth_subscribe with an id and pushes one notification for it.
+    node = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    node.on("connection", socket => {
+      nodeSockets.add(socket);
+      socket.on("close", () => nodeSockets.delete(socket));
+      socket.on("message", data => {
+        const call = JSON.parse(String(data));
+        if (call.method === "eth_subscribe") {
+          const id = "0xsub" + call.id;
+          socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, result: id }));
+          setTimeout(() => socket.send(JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { subscription: id, result: { number: "0x1" } } })), 10);
+        } else if (call.method === "eth_unsubscribe") {
+          socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, result: true }));
+        }
+      });
+    });
+    await new Promise(r => node.on("listening", r));
+    const net = { key: "test", name: "Test", chainId: 57073, host: "rpc.example.test", localHttp: local.url, localWs: `ws://127.0.0.1:${node.address().port}`, archive: [archive.url], explorer: "https://inkexplorer.xyz" };
+    const up = new Upstreams(net);
+    await up.checkLocal();
+    gw = createGateway(net, { upstreams: up });
+    await new Promise(r => gw.server.listen(0, "127.0.0.1", r));
+    base = `ws://127.0.0.1:${gw.server.address().port}/`;
+  });
+  after(() => {
+    gw.server.close();
+    clearInterval(gw.hub.heartbeat);
+    node.close();
+    local.server.close();
+    archive.server.close();
+  });
+
+  // Opens a client socket and collects every message it receives.
+  async function open() {
+    const socket = new WebSocket(base);
+    const inbox = [];
+    const waiters = [];
+    socket.on("message", data => {
+      inbox.push(JSON.parse(String(data)));
+      waiters.splice(0).forEach(w => w());
+    });
+    await new Promise((resolve, reject) => socket.once("open", resolve).once("error", reject));
+    const next = async (predicate = () => true) => {
+      for (;;) {
+        const i = inbox.findIndex(predicate);
+        if (i >= 0) return inbox.splice(i, 1)[0];
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("no message")), 3000);
+          waiters.push(() => { clearTimeout(timer); resolve(); });
+        });
+      }
+    };
+    return { socket, next, send: body => socket.send(JSON.stringify(body)) };
+  }
+
+  test("plain calls use the same path as HTTP", async () => {
+    const c = await open();
+    c.send([{ jsonrpc: "2.0", id: 1, method: "eth_chainId" }, { jsonrpc: "2.0", id: 2, method: "debug_traceTransaction", params: [] }]);
+    const answer = await c.next();
+    assert.equal(answer[0].result, "local:eth_chainId");
+    assert.equal(answer[1].error.code, -32601);
+    c.socket.close();
+  });
+
+  test("subscriptions are forwarded, notified and removed", async () => {
+    const c = await open();
+    c.send({ jsonrpc: "2.0", id: "s", method: "eth_subscribe", params: ["newHeads"] });
+    const subscribed = await c.next(m => m.id === "s");
+    assert.match(subscribed.result, /^0xsub/);
+    const note = await c.next(m => m.method === "eth_subscription");
+    assert.equal(note.params.subscription, subscribed.result);
+    c.send({ jsonrpc: "2.0", id: "u", method: "eth_unsubscribe", params: [subscribed.result] });
+    assert.equal((await c.next(m => m.id === "u")).result, true);
+    c.send({ jsonrpc: "2.0", id: "bad", method: "eth_subscribe", params: ["everything"] });
+    assert.equal((await c.next(m => m.id === "bad")).error.code, -32602);
+    c.socket.close();
+  });
+
+  test("binary frames are refused without closing the socket", async () => {
+    const c = await open();
+    c.socket.send(Buffer.from([1, 2, 3]), { binary: true });
+    assert.equal((await c.next()).error.code, -32700);
+    c.send({ jsonrpc: "2.0", id: 9, method: "eth_blockNumber" });
+    assert.ok((await c.next(m => m.id === 9)).result);
+    c.socket.close();
+  });
+
+  test("a socket holds at most the allowed number of subscriptions", async () => {
+    const c = await open();
+    for (let i = 0; i < LIMITS.subscriptionsPerSocket; i++) {
+      c.send({ jsonrpc: "2.0", id: i, method: "eth_subscribe", params: ["newHeads"] });
+      await c.next(m => m.id === i);
+    }
+    c.send({ jsonrpc: "2.0", id: "over", method: "eth_subscribe", params: ["newHeads"] });
+    assert.equal((await c.next(m => m.id === "over")).error.code, -32005);
+    c.socket.close();
+  });
+
+  test("an internal failure answers the client and keeps the process alive", async () => {
+    const c = await open();
+    const original = gw.core.handleAligned;
+    gw.core.handleAligned = async () => { throw new Error("unexpected"); };
+    try {
+      c.send({ jsonrpc: "2.0", id: 1, method: "eth_chainId" });
+      assert.equal((await c.next()).error.code, -32603);
+    } finally {
+      gw.core.handleAligned = original;
+    }
+    c.send({ jsonrpc: "2.0", id: 2, method: "eth_chainId" });
+    assert.equal((await c.next(m => m.id === 2)).result, "local:eth_chainId");
+    c.socket.close();
+  });
+
+  test("a node restart closes the client socket with 1012 so it reconnects", async () => {
+    const c = await open();
+    c.send({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] });
+    await c.next(m => m.id === 1);
+    const closed = new Promise(resolve => c.socket.once("close", code => resolve(code)));
+    for (const socket of nodeSockets) socket.terminate();
+    assert.equal(await closed, 1012);
+  });
 });

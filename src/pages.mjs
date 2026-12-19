@@ -1,10 +1,19 @@
+// @ts-check
 // Landing page and privacy policy. Self-contained: no external font, script, image or analytics.
+// Every figure on them (limits, providers, history window) is read from config.mjs, the same values
+// the gateway enforces, so the published policy cannot drift from the code.
 import { randomBytes } from "node:crypto";
 import { CONTACT_URL, LIMITS, LOCAL_HISTORY_BLOCKS, NETWORKS, POLICY_VERSION, SOURCE_URL, archiveLabel, ARCHIVE_NAMES } from "./config.mjs";
 
 const esc = value => String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const fmt = n => Number(n).toLocaleString("en-US");
 
+/**
+ * Headers of both HTML pages. The CSP allows only this response's own inline style and script
+ * (by nonce) and same-origin fetches (the live status on the landing page).
+ * @param {string} nonce  fresh per response
+ * @returns {Record<string, string>}
+ */
 export function securityHeaders(nonce) {
   return {
     "content-security-policy": [
@@ -56,6 +65,11 @@ footer{margin-top:40px;font-size:.88rem;color:var(--muted)}
 @media (max-width:560px){main{padding:24px 16px 48px}.label{min-width:0;width:100%;margin-bottom:-4px}.url{font-size:13px}}
 `;
 
+/**
+ * The common HTML document around a page body.
+ * @param {{ title: string, description: string, nonce: string, body: string, script?: string }} parts
+ * @returns {string}
+ */
 function shell({ title, description, nonce, body, script = "" }) {
   return `<!doctype html>
 <html lang="en">
@@ -79,10 +93,18 @@ ${script ? `<script nonce="${nonce}">${script}</script>` : ""}
 </html>`;
 }
 
+/**
+ * "dRPC and PublicNode", from the network's history providers.
+ * @param {import("./config.mjs").Network} net
+ */
 function providersText(net) {
   return net.archive.map(archiveLabel).join(" or ");
 }
 
+/**
+ * @param {import("./config.mjs").Network} net
+ * @returns {{ html: string, nonce: string }}
+ */
 export function landingPage(net) {
   const nonce = randomBytes(16).toString("base64");
   const https = `https://${net.host}`;
@@ -156,6 +178,10 @@ refresh(); setInterval(refresh, 15000);
   return { nonce, html: shell({ title: `${net.name} RPC · Ink Explorer`, description: `Free, private public RPC for ${net.name} (chain ${net.chainId}): HTTPS and WebSocket, no logs, no API key.`, nonce, body, script }) };
 }
 
+/**
+ * @param {import("./config.mjs").Network} net
+ * @returns {{ html: string, nonce: string }}
+ */
 export function privacyPage(net) {
   const nonce = randomBytes(16).toString("base64");
   const providers = [...new Set(Object.values(NETWORKS).flatMap(n => n.archive.map(archiveLabel)))];

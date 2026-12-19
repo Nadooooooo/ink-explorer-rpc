@@ -1,0 +1,16 @@
+{
+  // Type-checks the JavaScript sources from their JSDoc annotations. Nothing is compiled.
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.mjs", "scripts/**/*.mjs"]
+}

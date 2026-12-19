@@ -1,7 +1,15 @@
+// @ts-check
 // Ink Explorer public RPC gateway: one listener per network on 127.0.0.1, published through a
 // Cloudflare tunnel. Logs only totals; never an address, a request or a response.
+//
+//   GET  /          landing page (endpoints, limits, live status)
+//   GET  /privacy   privacy policy, generated from the same settings the code enforces
+//   GET  /health    JSON status; 200 while either our node or a history provider can serve
+//   POST /          JSON-RPC (single call or batch)
+//   WS   /          JSON-RPC over WebSocket, with eth_subscribe
 import http from "node:http";
 import { isIP } from "node:net";
+import { pathToFileURL } from "node:url";
 import { LIMITS, NETWORKS, POLICY_VERSION } from "./config.mjs";
 import { ClientKeys, ClientLimits } from "./limits.mjs";
 import { landingPage, privacyPage, securityHeaders } from "./pages.mjs";
@@ -10,6 +18,11 @@ import { RpcCore, Stats } from "./rpc.mjs";
 import { Upstreams } from "./upstream.mjs";
 import { SocketHub } from "./ws.mjs";
 
+/**
+ * Writes one line for the journal. `<6>`/`<4>` are syslog priorities (info, warning) that journald reads.
+ * @param {number} level
+ * @param {string} message
+ */
 const log = (level, message) => process.stdout.write(`<${level}>${message}\n`);
 
 const CORS = {
@@ -20,7 +33,12 @@ const CORS = {
   "access-control-max-age": "86400",
 };
 
-// An IPv6 client usually holds a whole /64, so limits apply to that prefix.
+/**
+ * What a rate limit applies to. An IPv6 client usually holds a whole /64, so limits apply to that
+ * prefix (otherwise rotating through addresses would lift them).
+ * @param {string} address
+ * @returns {string} the IPv4 address, or the normalised IPv6 /64 prefix
+ */
 export function limitKeyOf(address) {
   if (isIP(address) !== 6) return address;
   if (address.toLowerCase().startsWith("::ffff:")) return address.slice(7);
@@ -31,8 +49,13 @@ export function limitKeyOf(address) {
   return groups.slice(0, 4).map(g => (Number.parseInt(g, 16) || 0).toString(16)).join(":") + "::/64";
 }
 
-// Requests arrive from cloudflared on this host; Cloudflare puts the visitor's address in
-// CF-Connecting-IP. It is hashed at once and never kept.
+/**
+ * Requests arrive from cloudflared on this host; Cloudflare puts the visitor's address in
+ * CF-Connecting-IP. The header is trusted only from loopback, so nobody reaching the port another
+ * way can pick their own key. The result is hashed at once by ClientKeys and never kept.
+ * @param {import("node:http").IncomingMessage} req
+ * @returns {string}
+ */
 export function clientAddress(req) {
   const peer = req.socket.remoteAddress || "";
   const fromLoopback = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
@@ -41,6 +64,13 @@ export function clientAddress(req) {
   return limitKeyOf(peer);
 }
 
+/**
+ * Sends a complete answer: JSON (objects) or plain text (strings), never cached, CORS open.
+ * @param {import("node:http").ServerResponse} res
+ * @param {number} status
+ * @param {unknown} body
+ * @param {Record<string, string | number>} [headers]
+ */
 function send(res, status, body, headers = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   res.writeHead(status, {
@@ -55,10 +85,18 @@ function send(res, status, body, headers = {}) {
   res.end(text);
 }
 
+/**
+ * Reads a request body up to `limit` bytes. Past the limit it rejects with status 413 but keeps
+ * draining the socket, so the client still receives the 413 instead of a reset connection.
+ * @param {import("node:http").IncomingMessage} req
+ * @param {number} limit
+ * @returns {Promise<string>}
+ */
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"] || 0);
     if (declared > limit) return reject(Object.assign(new Error("too large"), { status: 413 }));
+    /** @type {Buffer[]} */
     const chunks = [];
     let size = 0;
     let over = false;
@@ -80,12 +118,19 @@ function readBody(req, limit) {
   });
 }
 
+/**
+ * Builds the HTTP + WebSocket server of one network. Nothing listens until `server.listen()`, so the
+ * tests can inject fake upstreams and fixed limits.
+ * @param {import("./config.mjs").Network} net
+ * @param {{ keys?: ClientKeys, limits?: ClientLimits, upstreams?: Upstreams, stats?: Stats }} [options]
+ */
 export function createGateway(net, { keys = new ClientKeys(), limits = new ClientLimits(), upstreams, stats = new Stats() } = {}) {
   const up = upstreams || new Upstreams(net);
   const core = new RpcCore(up, { stats });
   const hub = new SocketHub(net, core, limits, { log });
   const startedAt = Date.now();
 
+  /** Status for /health and the landing page. Contains no client data. */
   function health() {
     return {
       service: "Ink Explorer RPC",
@@ -104,6 +149,10 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     };
   }
 
+  /**
+   * @param {import("node:http").IncomingMessage} req
+   * @param {import("node:http").ServerResponse} res
+   */
   async function onRequest(req, res) {
     const url = new URL(req.url || "/", "http://localhost");
     const path = url.pathname;
@@ -137,7 +186,7 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     try {
       text = await readBody(req, LIMITS.bodyBytes);
     } catch (error) {
-      return send(res, error.status || 400, rpcError(null, ERR.limit, `Request body is limited to ${LIMITS.bodyBytes} bytes`), { connection: "close" });
+      return send(res, /** @type {any} */ (error).status || 400, rpcError(null, ERR.limit, `Request body is limited to ${LIMITS.bodyBytes} bytes`), { connection: "close" });
     }
     const parsed = parsePayload(text);
     if (parsed.error) {
@@ -159,6 +208,7 @@ export function createGateway(net, { keys = new ClientKeys(), limits = new Clien
     }
     entry.inFlight++;
     try {
+      /** @type {import("./rpc.mjs").Trace} */
       const trace = {};
       const answers = await core.handle(parsed.calls, { trace });
       const servedBy = trace.history ? (trace.local ? "mixed" : "history") : trace.local ? "node" : "gateway";
@@ -199,7 +249,7 @@ async function main() {
   const gateways = Object.values(NETWORKS).map(net => ({ net, ...createGateway(net) }));
   for (const g of gateways) {
     await g.up.start();
-    await new Promise(resolve => g.server.listen(g.net.port, "127.0.0.1", resolve));
+    await new Promise(resolve => g.server.listen(g.net.port, "127.0.0.1", () => resolve(undefined)));
     log(6, `${g.net.key}: listening on 127.0.0.1:${g.net.port} for ${g.net.host} (node ${g.up.healthy ? "healthy" : "not ready"})`);
   }
   const health = new Map(gateways.map(g => [g.net.key, g.up.healthy]));
@@ -227,4 +277,5 @@ async function main() {
   process.on("SIGINT", stop);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+// Run only when started directly (`node src/server.mjs`), not when imported by the tests.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

@@ -1,3 +1,4 @@
+// @ts-check
 // Settings of the public gateway. Everything that a user of the endpoint can feel (limits, third
 // parties) is also printed on the landing page and in the privacy policy, from these same values.
 
@@ -47,6 +48,21 @@ export const LOCAL_HISTORY_BLOCKS = 10_000;
 // The local node counts as healthy when its latest block is at most this old.
 export const MAX_HEAD_AGE_SECONDS = 60;
 
+/**
+ * One public endpoint. The gateway runs one HTTP listener per network.
+ * @typedef {object} Network
+ * @property {string} key        short id used in logs ("ink", "ink-sepolia")
+ * @property {string} name       human name shown on the pages
+ * @property {number} chainId
+ * @property {number} [port]     loopback port the tunnel forwards to
+ * @property {string} host       public host name, used in page links
+ * @property {string} localHttp  our own node, HTTP JSON-RPC
+ * @property {string} localWs    our own node, WebSocket JSON-RPC (subscriptions)
+ * @property {string[]} archive  history providers, tried in this order
+ * @property {string} explorer   block explorer linked from the pages
+ */
+
+/** @type {Record<string, Network>} */
 export const NETWORKS = {
   ink: {
     key: "ink",
@@ -78,6 +94,11 @@ export const ARCHIVE_NAMES = {
   "publicnode.com": { name: "PublicNode", privacy: "https://www.publicnode.com/privacy" },
 };
 
+/**
+ * Display name of a history provider, from its URL.
+ * @param {string} url
+ * @returns {string}
+ */
 export function archiveLabel(url) {
   const host = new URL(url).hostname;
   for (const [suffix, info] of Object.entries(ARCHIVE_NAMES)) if (host.endsWith(suffix)) return info.name;
