@@ -12,14 +12,20 @@ export class UpstreamError extends Error {}
 // The call itself asks for too much: tell the client, do not treat the node as down.
 export class TooLargeError extends Error {}
 
+// Bytes of upstream answers held right now, all requests together (see LIMITS.readingBytes).
+let reading = 0;
+/** For tests and /health: bytes of upstream answers being read right now. */
+export const readingNow = () => reading;
+
 /**
- * POSTs one JSON-RPC payload and parses the answer, reading at most LIMITS.responseBytes.
+ * POSTs one JSON-RPC payload and parses the answer, reading at most LIMITS.responseBytes, and
+ * GateBusy when all answers being read together would pass LIMITS.readingBytes.
  * Redirects are refused, so a provider cannot send our calls somewhere else.
  * @param {string} url
  * @param {unknown} body
  * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
  * @returns {Promise<any>} the parsed JSON (an object, or an array for a batch)
- * @throws {UpstreamError | TooLargeError}
+ * @throws {UpstreamError | TooLargeError | GateBusy}
  */
 export async function postJson(url, body, { fetchImpl = fetch, timeoutMs = LIMITS.callTimeoutMs } = {}) {
   let response;
@@ -42,13 +48,22 @@ export async function postJson(url, body, { fetchImpl = fetch, timeoutMs = LIMIT
   let text = "";
   const decoder = new TextDecoder();
   let size = 0;
-  for await (const chunk of response.body ?? []) {
-    size += chunk.length;
-    if (size > LIMITS.responseBytes) {
-      await response.body?.cancel().catch(() => {});
-      throw new TooLargeError("response too large");
+  try {
+    for await (const chunk of response.body ?? []) {
+      size += chunk.length;
+      reading += chunk.length;
+      if (size > LIMITS.responseBytes) {
+        await response.body?.cancel().catch(() => {});
+        throw new TooLargeError("response too large");
+      }
+      if (reading > LIMITS.readingBytes) {
+        await response.body?.cancel().catch(() => {});
+        throw new GateBusy();
+      }
+      text += decoder.decode(chunk, { stream: true });
     }
-    text += decoder.decode(chunk, { stream: true });
+  } finally {
+    reading -= size;
   }
   text += decoder.decode();
   if (response.status === 429) throw new UpstreamError("rate limited");
@@ -58,7 +73,17 @@ export async function postJson(url, body, { fetchImpl = fetch, timeoutMs = LIMIT
   } catch {
     throw new UpstreamError(`http ${response.status}`);
   }
+  // A JSON-RPC error may come with an HTTP error status; anything else with one is a failure.
+  if (!response.ok && !Array.isArray(parsed) && !isRpcShaped(parsed)) throw new UpstreamError(`http ${response.status}`);
   return parsed;
+}
+
+/**
+ * Whether a value is one JSON-RPC answer: an object with a `result` or an `error` member.
+ * @param {any} value
+ */
+function isRpcShaped(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value) && ("result" in value || "error" in value);
 }
 
 /**
@@ -67,7 +92,8 @@ export async function postJson(url, body, { fetchImpl = fetch, timeoutMs = LIMIT
  * @returns {import("./policy.mjs").RpcResponse | null}
  */
 function clean(response) {
-  if (!response || typeof response !== "object") return null;
+  // `{}`, a provider's own error page or a stray array is not an answer: never turn it into `null`.
+  if (!isRpcShaped(response)) return null;
   /** @type {import("./policy.mjs").RpcResponse} */
   const out = { jsonrpc: "2.0", id: response.id ?? null };
   if ("error" in response && response.error) {
@@ -167,10 +193,12 @@ export class Upstreams {
   async local(calls) {
     const response = await this.localGate.run(() => postJson(this.net.localHttp, calls, { fetchImpl: this.fetchImpl }));
     if (!Array.isArray(response)) {
-      // A batch-level failure: answer each call with it.
+      // A batch-level failure: answer each call with its error. A lone `result` for a whole batch
+      // is not an answer to any of the calls, so it becomes an error too.
+      const failure = clean(response);
       /** @type {import("./policy.mjs").RpcResponse} */
-      const failure = clean(response) || { jsonrpc: "2.0", id: null, error: { code: -32603, message: "Node error" } };
-      return calls.map(call => ({ ...failure, id: call.id ?? null }));
+      const error = failure?.error ? failure : { jsonrpc: "2.0", id: null, error: { code: -32603, message: "Node error" } };
+      return calls.map(call => ({ ...error, id: call.id ?? null }));
     }
     return response.map(clean);
   }
@@ -188,11 +216,14 @@ export class Upstreams {
   /**
    * One call to the first history provider that answers. A provider that fails or rate-limits us is
    * skipped for 60 s. Only `method` and `params` are sent.
+   * With `mustExist`, our node has shown that the data exists (it is only too old for it), so a `null`
+   * from a provider means that provider lacks it: the next one is asked, and no `null` is returned.
    * @param {import("./policy.mjs").RpcCall} call
+   * @param {{ mustExist?: boolean }} [options]
    * @returns {Promise<import("./policy.mjs").RpcResponse>}
    * @throws {UpstreamError | GateBusy | TooLargeError}
    */
-  async archive(call) {
+  async archive(call, { mustExist = false } = {}) {
     return this.archiveGate.run(async () => {
       for (const provider of this.providers) {
         if (provider.coolUntil > this.now()) continue;
@@ -204,6 +235,7 @@ export class Upstreams {
             provider.coolUntil = this.now() + 60_000;
             continue;
           }
+          if (mustExist && response.result === null) continue; // this provider does not keep that far back
           response.id = call.id ?? null;
           return response;
         } catch (error) {

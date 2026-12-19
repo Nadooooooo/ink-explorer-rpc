@@ -146,6 +146,7 @@ export function landingPage(net) {
 <tr><th scope="row">Rate</th><td>${LIMITS.perSecond} calls per second per client, bursts up to ${LIMITS.burst} (heavier calls such as eth_getLogs count more)</td></tr>
 <tr><th scope="row">Batch</th><td>Up to ${LIMITS.batchItems} calls, ${LIMITS.bodyBytes / 1024 / 1024} MiB per request</td></tr>
 <tr><th scope="row">eth_getLogs</th><td>Up to ${fmt(LIMITS.logsBlockRange)} blocks per query</td></tr>
+<tr><th scope="row">Answer size</th><td>Up to ${LIMITS.responseBytes / 1024 / 1024} MiB per request: narrow the query beyond</td></tr>
 <tr><th scope="row">WebSocket</th><td>${LIMITS.wsPerClient} connections per client, ${LIMITS.subscriptionsPerSocket} subscriptions per connection</td></tr>
 </table>
 <p class="small">When a limit is reached you get HTTP 429 with a Retry-After header, or JSON-RPC error -32005.</p>

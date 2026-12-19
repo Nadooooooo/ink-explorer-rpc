@@ -14,6 +14,9 @@ import { GateBusy } from "./limits.mjs";
 import { TooLargeError } from "./upstream.mjs";
 import { ERR, blockNumberOf, checkCall, isPrunedError, rpcError } from "./policy.mjs";
 
+// Methods whose `null` from our node can mean "too old for it" as well as "unknown".
+const AMBIGUOUS_NULL = new Set(["eth_getTransactionReceipt", "eth_getBlockReceipts"]);
+
 /** Totals printed every 10 minutes. Counters only: no method parameters, no client. */
 export class Stats {
   constructor() {
@@ -112,11 +115,12 @@ export class RpcCore {
   /**
    * Relays one call to the history providers and turns their failures into client-readable errors.
    * @param {import("./policy.mjs").RpcCall} call
+   * @param {{ mustExist?: boolean }} [options]  see Upstreams.archive()
    * @returns {Promise<import("./policy.mjs").RpcResponse>}
    */
-  async viaHistory(call) {
+  async viaHistory(call, options = {}) {
     try {
-      const response = await this.up.archive(call);
+      const response = await this.up.archive(call, options);
       this.stats.history++;
       return response;
     } catch (error) {
@@ -186,8 +190,22 @@ export class RpcCore {
         const internal = p.internal;
         if (localAnswers) {
           const answer = byId.get(internal.id) || rpcError(internal.id, ERR.internal, "No answer from node");
-          if (await this.needsHistory(internal, answer).catch(() => false)) {
-            out[p.index] = await this.viaHistory({ ...internal, id: p.call.id });
+          /** @type {boolean | undefined} */
+          let relay;
+          try {
+            relay = await this.needsHistory(internal, answer);
+          } catch {
+            relay = undefined; // the look-up that decides failed (node busy or down)
+          }
+          if (relay === undefined && answer.result === null && AMBIGUOUS_NULL.has(internal.method)) {
+            // Without that look-up a `null` receipt may be "too old for our node", not "not mined".
+            this.stats.failed++;
+            out[p.index] = rpcError(p.call.id, ERR.unavailable, "Could not check this receipt right now, retry shortly");
+            return;
+          }
+          if (relay) {
+            // Our node has shown the data exists: a provider's `null` is not an answer.
+            out[p.index] = await this.viaHistory({ ...internal, id: p.call.id }, { mustExist: true });
             counts.history++;
             return;
           }

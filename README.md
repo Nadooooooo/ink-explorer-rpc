@@ -52,6 +52,7 @@ Methods: reads, `eth_sendRawTransaction`, filters and subscriptions. No `debug_`
 | Rate | 50 calls/s per client, burst 250. `eth_getLogs` counts 5, `eth_call` 2, … (`WEIGHTS` in `src/config.mjs`) |
 | Batch | 100 calls, 1 MiB, at most 10 `eth_getLogs` / receipt calls |
 | `eth_getLogs` | 10,000 blocks per query |
+| Answer size | 8 MiB per call or batch: narrow the query beyond |
 | In flight | 24 per client; 64 on our node and 12 on history providers in total |
 | WebSocket | 20 connections per client, 50 subscriptions per connection, 2,000 connections in total |
 

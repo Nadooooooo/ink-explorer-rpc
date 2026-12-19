@@ -21,7 +21,13 @@ export const LIMITS = {
   subscriptionsPerSocket: 50,
   wsBufferedBytes: 8 * 1024 * 1024, // a socket that falls further behind is closed
   heavyPerBatch: 10, // eth_getLogs, eth_getBlockReceipts, eth_getFilterLogs in one batch
-  responseBytes: 64 * 1024 * 1024, // largest answer relayed for one request
+  // Largest answer relayed for one request. An answer is held about four times over while it is
+  // read, parsed and written back, and 24 can run at once for one client: keep this well under
+  // the service's 1 GiB memory limit.
+  responseBytes: 8 * 1024 * 1024,
+  // Answers being read at the same time, all requests together. Past it a request is told the
+  // server is busy instead of growing the process towards its memory limit.
+  readingBytes: 128 * 1024 * 1024,
   callTimeoutMs: 30_000,
   localConcurrency: 64, // calls running on our own node at once (the explorer keeps priority)
   archiveConcurrency: 12, // calls relayed to a history provider at once

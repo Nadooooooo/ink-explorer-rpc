@@ -7,7 +7,7 @@ import { landingPage, privacyPage } from "../src/pages.mjs";
 import { blockNumberOf, checkCall, isPrunedError, isUpstreamTrouble, parsePayload } from "../src/policy.mjs";
 import { RpcCore } from "../src/rpc.mjs";
 import { clientAddress, createGateway, limitKeyOf } from "../src/server.mjs";
-import { Upstreams } from "../src/upstream.mjs";
+import { Upstreams, postJson, readingNow } from "../src/upstream.mjs";
 import WebSocket, { WebSocketServer } from "ws";
 
 const HEAD = 64_000_000;
@@ -57,6 +57,7 @@ function localHandler(call) {
     case "eth_getTransactionReceipt":
       return { result: call.params[0] === "0xrecent" ? { status: "0x1" } : null };
     case "eth_getTransactionByHash":
+      if (call.params[0] === "0xlookupfails") throw new Error("node busy");
       if (call.params[0] === "0xold") return { result: { blockNumber: "0x" + OLD.toString(16) } };
       if (call.params[0] === "0xrecent") return { result: { blockNumber: "0x" + (HEAD - 5).toString(16) } };
       return { result: null };
@@ -99,6 +100,10 @@ describe("policy", () => {
     assert.equal(logs({ fromBlock: "earliest" }).error.code, -32005);
     assert.equal(logs({ fromBlock: "0x" + (HEAD - 100).toString(16) }), null);
     assert.equal(logs({ blockHash: "0x" + "b".repeat(64) }), null);
+    // Nodes read a null blockHash as "none": it must not skip the range check.
+    assert.equal(logs({ blockHash: null, fromBlock: "earliest", toBlock: "latest" }).error.code, -32005);
+    assert.equal(logs({ blockHash: "0x12" }).error.code, -32602);
+    assert.equal(logs({ blockHash: "0x" + "b".repeat(64), fromBlock: "0x1" }).error.code, -32602);
     assert.equal(logs({ fromBlock: "pending-ish" }).error.code, -32602);
   });
 
@@ -193,9 +198,15 @@ describe("routing", () => {
     archiveA = await fakeNode(call => {
       if (archiveBehaviour.a === "429") return { status: 429 };
       if (archiveBehaviour.a === "limit") return { error: { code: -32005, message: "rate limit exceeded" } };
+      if (archiveBehaviour.a === "empty") return {}; // neither result nor error
+      if (archiveBehaviour.a === "null") return { result: null }; // does not keep that far back
       return { result: `archiveA:${call.method}` };
     });
-    archiveB = await fakeNode(call => (archiveBehaviour.b === "down" ? { status: 503 } : { result: `archiveB:${call.method}` }));
+    archiveB = await fakeNode(call => {
+      if (archiveBehaviour.b === "down") return { status: 503 };
+      if (archiveBehaviour.b === "null") return { result: null };
+      return { result: `archiveB:${call.method}` };
+    });
   });
   after(() => [local, archiveA, archiveB].forEach(n => n.server.close()));
 
@@ -255,6 +266,58 @@ describe("routing", () => {
     const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
     assert.equal(r.result, "archiveB:eth_getBalance");
     archiveBehaviour.a = "ok";
+  });
+
+  test("an answer with neither result nor error is a provider failure, not null", async () => {
+    const c = await core();
+    archiveBehaviour.a = "empty";
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }]);
+    assert.equal(r.result, "archiveB:eth_getBalance");
+    archiveBehaviour.a = "ok";
+  });
+
+  test("an old receipt our node knows is never answered null by a provider that lacks it", async () => {
+    const c = await core();
+    archiveBehaviour.a = "null";
+    const [next] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: ["0xold"] }]);
+    assert.equal(next.result, "archiveB:eth_getTransactionReceipt", "the next provider is asked");
+    archiveBehaviour.b = "null";
+    const [none] = await c.handle([{ jsonrpc: "2.0", id: 2, method: "eth_getTransactionReceipt", params: ["0xold"] }]);
+    assert.equal(none.result, undefined);
+    assert.equal(none.error.code, -32000, "no provider had it: an error, not 'not mined'");
+    archiveBehaviour.a = "ok";
+    archiveBehaviour.b = "ok";
+  });
+
+  test("a null receipt is not passed on when the check of its age fails", async () => {
+    const c = await core();
+    const [r] = await c.handle([{ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: ["0xlookupfails"] }]);
+    assert.equal(r.error.code, -32000);
+  });
+
+  test("malformed upstream answers become errors", async () => {
+    const reply = (body, status = 200) => async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    // A single result for a whole batch answers none of its calls.
+    const lone = new Upstreams({ localHttp: "http://node.invalid", archive: [] }, { fetchImpl: reply({ jsonrpc: "2.0", id: 0, result: "0x5" }) });
+    const answers = await lone.local([{ jsonrpc: "2.0", id: 0, method: "eth_chainId" }, { jsonrpc: "2.0", id: 1, method: "eth_blockNumber" }]);
+    assert.deepEqual(answers.map(a => a.error?.code), [-32603, -32603]);
+    // A provider's own error page with an HTTP error status is a failure, not an answer.
+    const page = new Upstreams({ localHttp: "http://node.invalid", archive: ["https://history.invalid"] }, { fetchImpl: reply({ message: "Bad Gateway" }, 502) });
+    await assert.rejects(page.archive({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0xabc", "0x1"] }), /no history provider/);
+  });
+
+  test("answers read at the same time share one memory budget", async () => {
+    const reply = async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" + "a".repeat(64) }));
+    assert.equal((await postJson("http://node.invalid", {}, { fetchImpl: reply })).result.length, 66);
+    assert.equal(readingNow(), 0, "nothing stays counted after an answer");
+    const budget = LIMITS.readingBytes;
+    LIMITS.readingBytes = 16;
+    try {
+      await assert.rejects(postJson("http://node.invalid", {}, { fetchImpl: reply }), GateBusy);
+    } finally {
+      LIMITS.readingBytes = budget;
+    }
+    assert.equal(readingNow(), 0, "nor after a refusal");
   });
 
   test("when every provider fails the client gets a clear error", async () => {
@@ -529,6 +592,16 @@ describe("WebSocket gateway", () => {
     }
     c.send({ jsonrpc: "2.0", id: "over", method: "eth_subscribe", params: ["newHeads"] });
     assert.equal((await c.next(m => m.id === "over")).error.code, -32005);
+    c.socket.close();
+  });
+
+  test("one batch cannot open more subscriptions than allowed", async () => {
+    const c = await open();
+    const extra = 5;
+    c.send(Array.from({ length: LIMITS.subscriptionsPerSocket + extra }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "eth_subscribe", params: ["newHeads"] })));
+    const answers = await c.next(m => Array.isArray(m));
+    assert.equal(answers.filter(a => typeof a.result === "string").length, LIMITS.subscriptionsPerSocket);
+    assert.equal(answers.filter(a => a.error?.code === -32005).length, extra);
     c.socket.close();
   });
 

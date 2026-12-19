@@ -111,7 +111,8 @@ export function checkCall(call, { websocket, head }) {
   if (method === "eth_getLogs" || method === "eth_newFilter") {
     const filter = p[0];
     if (!filter || typeof filter !== "object") return rpcError(id, ERR.invalidParams, "Missing filter object");
-    if (filter.blockHash === undefined) {
+    // Nodes read `blockHash: null` as "no block hash": the range check must apply to it too.
+    if (filter.blockHash == null) {
       const from = blockNumberOf(filter.fromBlock ?? "latest", head);
       const to = blockNumberOf(filter.toBlock ?? "latest", head);
       if (from === null || to === null) return rpcError(id, ERR.invalidParams, "Invalid fromBlock or toBlock");
@@ -119,6 +120,13 @@ export function checkCall(call, { websocket, head }) {
         return rpcError(id, ERR.limit, `Block range is limited to ${LIMITS.logsBlockRange} blocks`, {
           from, to, limit: LIMITS.logsBlockRange,
         });
+      }
+    } else {
+      if (typeof filter.blockHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(filter.blockHash)) {
+        return rpcError(id, ERR.invalidParams, "blockHash must be a 32-byte hex string");
+      }
+      if (filter.fromBlock != null || filter.toBlock != null) {
+        return rpcError(id, ERR.invalidParams, "Use either blockHash or fromBlock/toBlock, not both");
       }
     }
   }

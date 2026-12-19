@@ -17,6 +17,7 @@ import { ERR, checkCall, parsePayload, rpcError, weightOf } from "./policy.mjs";
  * @property {number} nextId               next internal id on the upstream socket
  * @property {Map<number, PendingSubscription>} pending  upstream calls waiting for their answer
  * @property {Set<string>} subs            live subscription ids
+ * @property {number} subscribing           eth_subscribe calls still waiting for the node
  * @property {boolean} closed
  */
 
@@ -77,7 +78,7 @@ export class SocketHub {
     entry.sockets++;
     this.open++;
     /** @type {SocketState} */
-    const state = { client, clientKey, alive: true, upstream: null, upstreamReady: null, nextId: 1, pending: new Map(), subs: new Set(), closed: false };
+    const state = { client, clientKey, alive: true, upstream: null, upstreamReady: null, nextId: 1, pending: new Map(), subs: new Set(), subscribing: 0, closed: false };
     this.clients.add(state);
     client.on("pong", () => { state.alive = true; });
     // onMessage is async: an unexpected failure must answer this client, never become an unhandled
@@ -197,19 +198,25 @@ export class SocketHub {
    * @returns {Promise<import("./policy.mjs").RpcResponse>}
    */
   async subscription(state, call) {
-    if (call.method === "eth_subscribe" && state.subs.size >= LIMITS.subscriptionsPerSocket) {
+    const subscribing = call.method === "eth_subscribe";
+    // Calls still waiting for the node count too, or one batch could open any number of them.
+    if (subscribing && state.subs.size + state.subscribing >= LIMITS.subscriptionsPerSocket) {
       return rpcError(call.id, ERR.limit, `At most ${LIMITS.subscriptionsPerSocket} subscriptions per connection`);
     }
+    if (subscribing) state.subscribing++;
+    const settle = () => { if (subscribing) state.subscribing--; };
     let upstream;
     try {
       upstream = await this.upstreamFor(state);
     } catch {
+      settle();
       return rpcError(call.id, ERR.unavailable, "Subscriptions temporarily unavailable");
     }
     const internalId = state.nextId++;
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         state.pending.delete(internalId);
+        settle();
         resolve(rpcError(call.id, ERR.unavailable, "Node did not answer"));
       }, LIMITS.callTimeoutMs);
       state.pending.set(internalId, {
@@ -218,6 +225,7 @@ export class SocketHub {
         subId: call.params?.[0],
         resolve: response => {
           clearTimeout(timer);
+          settle();
           resolve(response);
         },
       });
